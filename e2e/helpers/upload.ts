@@ -1,15 +1,17 @@
+import type { JsonObject } from "@bufbuild/protobuf";
 import type { Page } from "@playwright/test";
 import { settled, stmtClient } from "./api";
 import { sessionIn } from "./auth";
 import { recording } from "./config";
 import { expect } from "./test";
 
-// uploadStmt uploads the export at fixture from the current page and
-// returns the id of its run once the run reaches state. A statement whose run
+// uploadStmt uploads fixture from the current page and returns the id of its
+// run once the run reaches state. A fixture is the path of an export, or a
+// standard format statement as relStmt returns it. A statement whose run
 // wrote its rows has also settled. The activity sheet stays open.
 export async function uploadStmt(
   page: Page,
-  fixture: string,
+  fixture: string | JsonObject,
   opts: {
     state: string;
     // earlier is how many uploads the activity sheet already lists. The
@@ -26,7 +28,15 @@ export async function uploadStmt(
   },
 ): Promise<string> {
   await page.getByTestId("upload-stmt").click();
-  await page.getByTestId("upload-file").setInputFiles(fixture);
+  await page.getByTestId("upload-file").setInputFiles(
+    typeof fixture === "string"
+      ? fixture
+      : {
+          name: "stmt.json",
+          mimeType: "application/json",
+          buffer: Buffer.from(JSON.stringify(fixture)),
+        },
+  );
   if (opts.rows) {
     await expect(page.getByTestId("upload-rows")).toHaveText(opts.rows);
   }

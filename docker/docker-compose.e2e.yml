@@ -37,6 +37,8 @@ services:
       EODHD_API_KEY: ${EODHD_API_KEY:-}
     volumes:
       - ./vcrproxy:/cassettes
+    ports:
+      - "8092:8080"
     networks:
       default:
         aliases:
@@ -89,6 +91,7 @@ services:
       E2E_VCR_MODE: ${E2E_VCR_MODE:-replay}
       E2E_DATABASE_URL: postgres://stonks:stonks@postgres:5432/stonks?sslmode=disable
       E2E_REDIS_URL: redis://redis:6379/0
+      E2E_VCR_URL: http://vcrproxy:8080
     volumes:
       - ../e2e:/e2e
       - ./client/entrypoint.sh:/entrypoint.sh:ro

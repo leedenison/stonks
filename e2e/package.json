@@ -3,7 +3,7 @@
   "private": true,
   "scripts": {
     "test": "playwright test",
-    "lint": "eslint --max-warnings 0 .",
+    "lint": "eslint --max-warnings 0 . && node lint-rules.test.mjs",
     "lint:fix": "eslint --max-warnings 0 --fix .",
     "typecheck": "tsc --noEmit"
   },
