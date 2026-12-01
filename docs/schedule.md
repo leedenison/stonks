@@ -26,6 +26,8 @@ of open issues and ADRs at `docs/tasks/<label>/`.
   them for an administrator, and a display currency each user selects.
 
 ```
+     012 e2e dates
+           |
        010 chart
            |
   011 display currency
