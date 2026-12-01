@@ -1,7 +1,6 @@
 ---
 title: Price chart on the instrument details page
 type: task
-dependencies: [012]
 ---
 
 ## Scope
