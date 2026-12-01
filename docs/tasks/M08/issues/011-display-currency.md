@@ -25,3 +25,4 @@ The display currency affects only the profile page in this milestone.
 
 * An e2e spec selects a currency in which the holdings of the fixtures are not priced. It
   then reads the fetched rates from the rate chart on the details page of that currency.
+  It reads fetched rates, so it is a relative spec.

@@ -25,7 +25,8 @@ export default defineConfig({
     {
       name: "chromium",
       use: { ...devices["Desktop Chrome"] },
-      testIgnore: /(reassert-tickers|refresh-corp-acts|fetch-prices)\.spec\.ts/,
+      testIgnore:
+        /(reassert-tickers|refresh-corp-acts)\.spec\.ts|fetch-prices\.relative\.spec\.ts/,
     },
     {
       name: "system",
@@ -42,7 +43,7 @@ export default defineConfig({
     {
       name: "prices",
       use: { ...devices["Desktop Chrome"] },
-      testMatch: /fetch-prices\.spec\.ts/,
+      testMatch: /fetch-prices\.relative\.spec\.ts/,
       dependencies: ["corp-acts"],
     },
   ],

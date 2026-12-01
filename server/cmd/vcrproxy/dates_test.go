@@ -8,11 +8,14 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/dnaeon/go-vcr.v4/pkg/cassette"
 )
@@ -311,6 +314,80 @@ func lastDay(t *testing.T, rule responseDate, body string) time.Time {
 	return last
 }
 
+// relative lists, for each host, the rules that move the dates of a security
+// that a relative spec states. Bars are left out, since they move for every
+// security. Massive knows COST by its ticker and, for identifier events, by
+// its composite FIGI.
+var relative = map[string]host{
+	"massive.vcr": {
+		ResponseDates: []responseDate{
+			{Path: "/vX/reference/tickers/BBG000F6H8W8/events", Member: "results.events[].date", Format: formatDate},
+			{Path: "/stocks/v1/splits", Where: map[string]string{"ticker": "COST"}, Member: "results[].execution_date", Format: formatDate},
+		},
+		RequestDates: []requestDate{{Path: "/v3/reference/tickers/COST", Param: "date"}},
+	},
+}
+
+// everySecurity lists, for each host, the rules that move the bars of every
+// security.
+var everySecurity = map[string][]responseDate{
+	"massive.vcr": {{Path: "/v2/aggs/ticker/*/range/*/*/*/*", Member: "results[].t", Format: formatEpochMS}},
+	"eodhd.vcr":   {{Path: "/api/eod/*", Member: "[].date", Format: formatDate}},
+}
+
+// TestShippedRulesNameRelativeSecurities checks that the hosts file moves the
+// bars of every security and, beyond them, only the dates of a security that
+// a relative spec states. A rule for any other security would move a date
+// under an absolute spec.
+func TestShippedRulesNameRelativeSecurities(t *testing.T) {
+	cfg, err := load(shipped)
+	require.NoError(t, err)
+	for name, h := range cfg.Hosts {
+		want := append(slices.Clone(everySecurity[name]), relative[name].ResponseDates...)
+		if diff := cmp.Diff(want, h.ResponseDates, cmpopts.EquateEmpty()); diff != "" {
+			t.Errorf("%s response dates (-want +got):\n%s", name, diff)
+		}
+		if diff := cmp.Diff(relative[name].RequestDates, h.RequestDates, cmpopts.EquateEmpty()); diff != "" {
+			t.Errorf("%s request dates (-want +got):\n%s", name, diff)
+		}
+	}
+}
+
+// TestShippedRequestDates replays each recorded request that a request rule
+// names. It sends the request five days after the anchor day, with its date
+// moved as a relative spec moves it. A rule that matches no recorded request
+// fails.
+func TestShippedRequestDates(t *testing.T) {
+	cfg, err := load(shipped)
+	require.NoError(t, err)
+	srv := serveOn(t, "replay", cfg, time.Time(cfg.Anchor).AddDate(0, 0, 5))
+	for name, h := range cfg.Hosts {
+		c, err := cassette.Load(strings.TrimSuffix(h.Recorded, ".yaml"))
+		require.NoError(t, err)
+		for _, rule := range h.RequestDates {
+			asked := 0
+			for _, i := range c.Interactions {
+				u, err := url.Parse(i.Request.URL)
+				require.NoError(t, err)
+				q := u.Query()
+				d, err := time.Parse(time.DateOnly, q.Get(rule.Param))
+				if err != nil || !matches(rule.Path, u.Path) {
+					continue
+				}
+				asked++
+				q.Set(rule.Param, d.AddDate(0, 0, 5).Format(time.DateOnly))
+				u.RawQuery = q.Encode()
+				if resp, body := get(t, srv, name, u.RequestURI()); resp.StatusCode != i.Response.Code {
+					t.Errorf("GET %s %s = %d %s, want the recorded %d", name, u.RequestURI(), resp.StatusCode, body, i.Response.Code)
+				}
+			}
+			if asked == 0 {
+				t.Errorf("%s: no recorded request carries %s on %s", name, rule.Param, rule.Path)
+			}
+		}
+	}
+}
+
 // TestShippedResponseDates replays every dated answer in the e2e stack's
 // cassettes on the anchor day and on two later days, the second across a
 // year end and the leap day of 2028. Each series must end as many days
@@ -338,11 +415,11 @@ func TestShippedResponseDates(t *testing.T) {
 						}
 						recorded, err := http.ParseTime(i.Response.Headers.Get("Date"))
 						require.NoError(t, err)
+						answers++
 						sent := lastDay(t, rule, i.Response.Body)
 						if sent.IsZero() {
 							continue
 						}
-						answers++
 						resp, body := get(t, srv, name, u.RequestURI())
 						if resp.StatusCode != http.StatusOK {
 							t.Fatalf("GET %s %s = %d %s", name, u.RequestURI(), resp.StatusCode, body)
@@ -353,7 +430,7 @@ func TestShippedResponseDates(t *testing.T) {
 						}
 					}
 					if answers == 0 {
-						t.Errorf("%s: no recorded answer holds %s on %s", name, rule.Member, rule.Path)
+						t.Errorf("%s: no recorded answer on %s", name, rule.Path)
 					}
 				}
 			}

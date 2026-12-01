@@ -1,6 +1,7 @@
-import fs from "node:fs";
-import path from "node:path";
-import { fromJson, type JsonValue } from "@bufbuild/protobuf";
+// The spec asserts which days a price fetch leaves as gaps, and a fetch runs
+// to the last completed day. The outcome therefore depends on how far the
+// dates of the spec lie from today.
+import { fromJson } from "@bufbuild/protobuf";
 import { FetchKind } from "../gen/admin/block/v1/block_pb";
 import type { PriceGap } from "../gen/admin/price/v1/price_pb";
 import { FetchOutcome, type UserRun } from "../gen/admin/run/v1/run_pb";
@@ -16,25 +17,14 @@ import {
   stmtClient,
 } from "../helpers/api";
 import { deleteRuns } from "../helpers/db";
+import { relDay, relStmt } from "../helpers/relative";
 import { expect, test } from "../helpers/test";
 import { uploadStmt } from "../helpers/upload";
 
-// The fixture buys VOD in London on 2025-06-02, stated by its ISIN, and COST
-// on 2026-10-05. No other spec states either, and VOD brings GBP into use.
-const fixture = path.resolve(
-  __dirname,
-  "..",
-  "fixtures",
-  "standard-prices.json",
-);
-// A day on which both are held, inside the years the recordings hold.
-const held = "2026-10-05";
-// The recordings come from keys that serve one or two years. EODHD's
-// recorded history of VOD starts in November 2025, and Massive does not serve
-// London, so the first months of the VOD holding stay a gap on every day
-// the suite runs. A recording from a key that serves every year closes the
-// gap, and the run from the panel then needs another gap to ask for.
-const gapDay = "2025-06-02";
+// As of the anchor day of the recordings, the fixture buys VOD in London on
+// 2025-06-02, stated by its ISIN, and COST on 2026-10-05. No other spec
+// states either, and VOD brings GBP into use.
+const fixture = "standard-prices.json";
 
 // EODHD's symbol for VOD in London, which its fetch key records.
 const vodSymbol = "VOD.LSE";
@@ -71,9 +61,20 @@ test("fetches prices after a statement and from the runs panel", async ({
   const { session } = await signIn("admin");
   const admin = adminRunClient(session);
   const prices = priceClient(session);
+  // A day on which both are held, inside the years the recordings hold.
+  const held = relDay("2026-10-05");
+  // The recordings come from keys that serve one or two years. As of the
+  // anchor day EODHD's recorded history of VOD starts in November 2025, and
+  // Massive does not serve London, so the first months of the VOD holding
+  // stay a gap on every day the suite runs. A recording from a key that
+  // serves every year closes the gap, and the run from the panel then needs
+  // another gap to ask for.
+  const gapDay = relDay("2025-06-02");
 
   await page.goto("/txns");
-  const runId = await uploadStmt(page, fixture, { state: "completed" });
+  const runId = await uploadStmt(page, relStmt(fixture), {
+    state: "completed",
+  });
 
   // The statement's fetch is a system run. It asks Massive first, and EODHD
   // for what Massive left.
@@ -148,10 +149,7 @@ test("fetches prices after a statement and from the runs panel", async ({
   // from the cache.
   const other = await seed();
   const stmts = stmtClient(other.session);
-  const stmt = fromJson(
-    StmtSchema,
-    JSON.parse(fs.readFileSync(fixture, "utf8")) as JsonValue,
-  );
+  const stmt = fromJson(StmtSchema, relStmt(fixture));
   const second = (await stmts.createStmt({ stmt })).run!.id;
   await expect
     .poll(async () => (await admin.getRun({ runId: second })).run?.run?.state)
