@@ -4,16 +4,22 @@
 //
 // One proxy serves every provider. It routes a request by the hostname it was
 // sent to, and the compose network aliases each provider's hostname to the
-// proxy. A hosts file maps each hostname to the provider's upstream, its
-// cassettes, its credential, the response fields it redacts and the least
-// time between upstream calls when recording. Each provider keeps its own
-// cassettes, so one is re-recorded without touching the others.
+// proxy. A hosts file states the anchor day and maps each hostname to the
+// provider's settings. Each provider keeps its own cassettes, so one is
+// re-recorded without touching the others.
 //
 // In replay mode the proxy answers from the recorded cassette, replaying an
 // interaction as often as it is asked for, and reaches nothing. In record
 // mode it replays what the recording holds, forwards the rest to the upstream
 // and appends what comes back. A request is matched on its method, URL and
 // body.
+//
+// A cassette holds what the provider was asked and what it sent. The service
+// reads its own clock, so a recorded answer falls further behind on each
+// later day. The hosts file therefore names dates that the proxy moves by
+// whole UTC days, forward in an answer and back in a request. The proxy
+// measures those days to the day on which it started, so every answer of one
+// run agrees.
 //
 // The credential the stack sends is removed before matching or forwarding.
 // When recording, the provider's own credential is read from the proxy's
@@ -78,11 +84,11 @@ func main() {
 }
 
 func run(ctx context.Context, o options, log *slog.Logger) error {
-	hosts, err := load(o.hosts)
+	cfg, err := load(o.hosts)
 	if err != nil {
 		return err
 	}
-	p, err := newProxy(o.mode, hosts, log)
+	p, err := newProxy(o.mode, cfg, time.Now, log)
 	if err != nil {
 		return err
 	}
@@ -97,11 +103,18 @@ func run(ctx context.Context, o options, log *slog.Logger) error {
 		_ = srv.Shutdown(shutdown)
 	}()
 
-	log.Info("listening", "addr", o.addr, "mode", o.mode, "hosts", slices.Sorted(maps.Keys(hosts)))
+	log.Info("listening", "addr", o.addr, "mode", o.mode, "hosts", slices.Sorted(maps.Keys(cfg.Hosts)), "today", p.start.Format(time.DateOnly), "anchor", time.Time(cfg.Anchor).Format(time.DateOnly))
 	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 		return errors.Join(err, p.Close())
 	}
 	return p.Close()
+}
+
+// config is the hosts file.
+type config struct {
+	// Anchor is the day as of which the cassettes hold each request date.
+	Anchor day             `json:"anchor"`
+	Hosts  map[string]host `json:"hosts"`
 }
 
 // host is one provider's entry in the hosts file. Cassette paths are
@@ -115,6 +128,10 @@ type host struct {
 	Credential *credential `json:"credential"`
 	// Redact names the JSON members replaced in what a recording saves.
 	Redact []string `json:"redact"`
+	// ResponseDates and RequestDates name the dates moved in what the proxy
+	// answers and in what it is asked.
+	ResponseDates []responseDate `json:"response_dates"`
+	RequestDates  []requestDate  `json:"request_dates"`
 }
 
 // credential is where a provider's requests carry the credential, and the
@@ -141,32 +158,38 @@ func (d *duration) UnmarshalJSON(b []byte) error {
 }
 
 // load reads the hosts file at path.
-func load(path string) (map[string]host, error) {
+func load(path string) (config, error) {
 	if path == "" {
-		return nil, errors.New("-hosts names no file")
+		return config{}, errors.New("-hosts names no file")
 	}
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("hosts: %w", err)
+		return config{}, fmt.Errorf("hosts: %w", err)
 	}
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
-	var hosts map[string]host
-	if err := dec.Decode(&hosts); err != nil {
-		return nil, fmt.Errorf("hosts %s: %w", path, err)
+	var cfg config
+	if err := dec.Decode(&cfg); err != nil {
+		return config{}, fmt.Errorf("hosts %s: %w", path, err)
+	}
+	if time.Time(cfg.Anchor).IsZero() {
+		return config{}, fmt.Errorf("hosts %s: no anchor day", path)
 	}
 	dir := filepath.Dir(path)
-	for name, h := range hosts {
+	for name, h := range cfg.Hosts {
 		if h.Recorded == "" {
-			return nil, fmt.Errorf("hosts %s: %s names no recorded cassette", path, name)
+			return config{}, fmt.Errorf("hosts %s: %s names no recorded cassette", path, name)
+		}
+		if err := h.validate(); err != nil {
+			return config{}, fmt.Errorf("hosts %s: %s: %w", path, name, err)
 		}
 		h.Recorded = filepath.Join(dir, h.Recorded)
 		if h.Authored != "" {
 			h.Authored = filepath.Join(dir, h.Authored)
 		}
-		hosts[name] = h
+		cfg.Hosts[name] = h
 	}
-	return hosts, nil
+	return cfg, nil
 }
 
 // proxy answers requests from each provider's cassettes and, when
@@ -175,14 +198,22 @@ type proxy struct {
 	routes map[string]*httputil.ReverseProxy
 	recs   []*recorder.Recorder
 	log    *slog.Logger
+	// start is the UTC day on which the proxy started, and anchor the anchor
+	// day of its hosts file.
+	start, anchor time.Time
 }
 
-func newProxy(mode string, hosts map[string]host, log *slog.Logger) (*proxy, error) {
+// newProxy returns a proxy for cfg whose start day is the UTC day of now. It
+// fails when that day is before the anchor day.
+func newProxy(mode string, cfg config, now func() time.Time, log *slog.Logger) (*proxy, error) {
 	if mode != "replay" && mode != "record" {
 		return nil, fmt.Errorf("mode %q is neither replay nor record", mode)
 	}
-	p := &proxy{routes: map[string]*httputil.ReverseProxy{}, log: log}
-	for name, h := range hosts {
+	p := &proxy{routes: map[string]*httputil.ReverseProxy{}, log: log, start: utcDay(now()), anchor: time.Time(cfg.Anchor)}
+	if p.anchor.After(p.start) {
+		return nil, fmt.Errorf("anchor day %s is after today, %s", p.anchor.Format(time.DateOnly), p.start.Format(time.DateOnly))
+	}
+	for name, h := range cfg.Hosts {
 		rp, err := p.route(mode, h)
 		if err != nil {
 			return nil, errors.Join(fmt.Errorf("host %s: %w", name, err), p.Close())
@@ -269,9 +300,10 @@ func (p *proxy) route(mode string, h host) (*httputil.ReverseProxy, error) {
 			if c := h.Credential; c != nil {
 				strip(r.Out, *c)
 			}
+			unshift(r.Out.URL, h.RequestDates, daysBetween(p.anchor, p.start))
 			r.Out.Header.Del("Accept-Encoding")
 		},
-		Transport:    chain(rts),
+		Transport:    dated{rules: h.ResponseDates, start: p.start, next: chain(rts)},
 		ErrorHandler: p.unanswered,
 	}, nil
 }
@@ -325,12 +357,22 @@ func name(path string) string {
 // bodyKey carries the request body to the error handler, which names it.
 type bodyKey struct{}
 
-// ServeHTTP answers GET /healthz with 200 and proxies everything else to the
-// provider of the request's hostname. A hostname the hosts file does not name
-// gets a 502.
+// ServeHTTP answers GET /healthz with 200 and GET /anchor with the start day
+// and the anchor day. It proxies everything else to the provider of the
+// request's hostname. A hostname the hosts file does not name gets a 502.
 func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet && r.URL.Path == "/healthz" {
 		w.WriteHeader(http.StatusOK)
+		return
+	}
+	if r.Method == http.MethodGet && r.URL.Path == "/anchor" {
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(map[string]string{
+			"today":  p.start.Format(time.DateOnly),
+			"anchor": p.anchor.Format(time.DateOnly),
+		}); err != nil {
+			p.log.Warn("anchor", "err", err)
+		}
 		return
 	}
 	hostname := r.Host
