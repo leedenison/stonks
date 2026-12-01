@@ -59,6 +59,39 @@ a different security per spec, so no spec's lookup finds an instrument another s
 fetch created. The integration tier owns what the parser makes of the provider's
 responses; e2e asserts what the system does with the outcome.
 
+## Dates
+
+A spec is **relative** when an outcome it asserts depends on how far one of its dates
+lies from today. A price fetch runs to the last completed day, so a spec that asserts a
+fetched price, a rate or a price gap is relative. Every other spec is **absolute**. The
+filename says which.
+
+* An **absolute spec** is `name.spec.ts`. A date literal in it means that day, and its
+  fixture is uploaded as it is. A spec that needs today reads the day from a timestamp
+  the server wrote, with `utcDay`.
+* A **relative spec** is `name.relative.spec.ts`. Every date in it is relative. It
+  writes each date as `relDay("2026-10-05")`, which is the date as of the anchor day in
+  `docker/vcrproxy/hosts.json`. The helper adds the days since the anchor day. Its
+  statement is a standard format fixture loaded with `relStmt`, which moves the dates
+  of the fixture in the same way. Both helpers are called inside a test or a hook.
+
+ESLint enforces both. A date literal outside `relDay()` fails in a relative spec, and an
+absolute spec cannot import `helpers/relative`.
+
+`vcrproxy` moves recorded dates to match. It moves every price bar, so a fetch is
+answered on any day. It moves every other date only for a security that `hosts.json`
+names.
+
+A relative spec follows three more rules.
+
+* No absolute spec states a security that the relative spec states.
+* `hosts.json` names the security on each provider route that carries a date the
+  service reads or sends: a lookup date, the date of an identifier event, the date of a
+  corporate action.
+* The spec never asserts a count of days that runs to today.
+
+`make e2e-record` records on any day. A relative spec is recorded in one run.
+
 ## Shape of a spec
 
 `test` comes from `e2e/helpers/test.ts`, whose fixtures seed the users a test needs:
