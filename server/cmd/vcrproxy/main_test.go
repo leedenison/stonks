@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -28,6 +27,8 @@ const (
 	secret     = "real-key"
 	secretEnv  = "VCRPROXY_TEST_KEY"
 	stackValue = "placeholder"
+	// shipped is the hosts file of the e2e stack.
+	shipped = "../../../docker/vcrproxy/hosts.json"
 )
 
 // upstream is a provider that counts its calls, echoes the request body and
@@ -64,7 +65,13 @@ func figi(up, dir string) host {
 
 func serve(t *testing.T, mode string, hosts map[string]host) *httptest.Server {
 	t.Helper()
-	p, err := newProxy(mode, hosts, slog.New(slog.DiscardHandler))
+	return serveOn(t, mode, config{Hosts: hosts}, time.Now())
+}
+
+// serveOn runs a proxy for cfg whose start day is the day of start.
+func serveOn(t *testing.T, mode string, cfg config, start time.Time) *httptest.Server {
+	t.Helper()
+	p, err := newProxy(mode, cfg, func() time.Time { return start }, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
 	srv := httptest.NewServer(p)
 	t.Cleanup(func() {
@@ -77,7 +84,13 @@ func serve(t *testing.T, mode string, hosts map[string]host) *httptest.Server {
 // record runs a proxy in record mode for fn, then writes the recordings.
 func record(t *testing.T, hosts map[string]host, fn func(*httptest.Server)) {
 	t.Helper()
-	p, err := newProxy("record", hosts, slog.New(slog.DiscardHandler))
+	recordOn(t, config{Hosts: hosts}, time.Now(), fn)
+}
+
+// recordOn is record for cfg, by a proxy whose start day is the day of start.
+func recordOn(t *testing.T, cfg config, start time.Time, fn func(*httptest.Server)) {
+	t.Helper()
+	p, err := newProxy("record", cfg, func() time.Time { return start }, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
 	srv := httptest.NewServer(p)
 	fn(srv)
@@ -247,7 +260,7 @@ func TestRecordWithoutCredentialReplays(t *testing.T) {
 // refused.
 func TestLoadNeedsRecorded(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "hosts.json")
-	require.NoError(t, os.WriteFile(path, []byte(`{"p.vcr": {"upstream": "https://example.invalid"}}`), 0o600))
+	require.NoError(t, os.WriteFile(path, []byte(`{"anchor": "2026-11-26", "hosts": {"p.vcr": {"upstream": "https://example.invalid"}}}`), 0o600))
 	if _, err := load(path); err == nil || !strings.Contains(err.Error(), "p.vcr") {
 		t.Errorf("load() error = %v, want one naming p.vcr", err)
 	}
@@ -330,7 +343,7 @@ func TestHealthz(t *testing.T) {
 // recording, rather than answering every request with a 502.
 func TestReplayNeedsRecording(t *testing.T) {
 	hosts := map[string]host{figiHost: figi("https://example.invalid", t.TempDir())}
-	if _, err := newProxy("replay", hosts, slog.New(slog.DiscardHandler)); err == nil {
+	if _, err := newProxy("replay", config{Hosts: hosts}, time.Now, slog.New(slog.DiscardHandler)); err == nil {
 		t.Fatal("newProxy() = nil error, want a missing cassette")
 	}
 }
@@ -341,16 +354,16 @@ func TestReplayNeedsRecording(t *testing.T) {
 func TestLoad(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "hosts.json")
-	require.NoError(t, os.WriteFile(path, []byte(`{"openfigi.vcr": {"upstream": "https://api.openfigi.com", "recorded": "openfigi/recorded.yaml", "authored": "openfigi/authored.yaml", "interval": "2.5s", "credential": {"in": "header", "name": "X-OPENFIGI-APIKEY"}}}`), 0o600))
-	hosts, err := load(path)
+	require.NoError(t, os.WriteFile(path, []byte(`{"anchor": "2026-11-26", "hosts": {"openfigi.vcr": {"upstream": "https://api.openfigi.com", "recorded": "openfigi/recorded.yaml", "authored": "openfigi/authored.yaml", "interval": "2.5s", "credential": {"in": "header", "name": "X-OPENFIGI-APIKEY"}}}}`), 0o600))
+	cfg, err := load(path)
 	require.NoError(t, err)
-	h := hosts[figiHost]
+	h := cfg.Hosts[figiHost]
 	if h.Recorded != filepath.Join(dir, "openfigi", "recorded.yaml") || h.Authored != filepath.Join(dir, "openfigi", "authored.yaml") || h.Interval != duration(2500*time.Millisecond) {
 		t.Errorf("load() = %+v, want paths under %s and 2.5s", h, dir)
 	}
 
 	h.Credential.In = "body"
-	if _, err := newProxy("replay", map[string]host{figiHost: h}, slog.New(slog.DiscardHandler)); err == nil || !strings.Contains(err.Error(), "body") {
+	if _, err := newProxy("replay", config{Hosts: map[string]host{figiHost: h}}, time.Now, slog.New(slog.DiscardHandler)); err == nil || !strings.Contains(err.Error(), "body") {
 		t.Errorf("newProxy() error = %v, want one refusing a credential in the body", err)
 	}
 }
@@ -358,11 +371,9 @@ func TestLoad(t *testing.T) {
 // TestMassiveRedaction checks that the proxy redacts the members of a Massive
 // record that the integration's own recordings redact.
 func TestMassiveRedaction(t *testing.T) {
-	b, err := os.ReadFile("../../../docker/vcrproxy/hosts.json")
+	cfg, err := load(shipped)
 	require.NoError(t, err)
-	var hosts map[string]host
-	require.NoError(t, json.Unmarshal(b, &hosts))
-	if got := hosts["massive.vcr"].Redact; !slices.Equal(got, massive.Redacted) {
+	if got := cfg.Hosts["massive.vcr"].Redact; !slices.Equal(got, massive.Redacted) {
 		t.Errorf("massive.vcr redacts %v, want %v", got, massive.Redacted)
 	}
 }
